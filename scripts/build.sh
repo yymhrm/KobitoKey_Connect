@@ -68,6 +68,91 @@ for target in "${targets[@]}"; do
     kai)   # 小人キー改: 超と同じで、ジェスチャーパッドだけ止める(snippet kobitokey-kai)
       build_one KobitoKeyKai_right "KobitoKeyChoKai_right rgbled_adapter" "kobitokey-connect-usb;kobitokey-kai"
       build_one KobitoKeyKai_left  "KobitoKeyChoKai_left rgbled_adapter" kobitokey-kai
+      # Build a separate diagnostic image after the unmodified pair.
+      # Keep the generated instrumentation out of subsequent targets.
+      (
+        set -e
+        driver="$WS/zmk-driver-paw3222/src/paw3222.c"
+        motor="$WS/config/src/kobitokey_haptic.c"
+        backup=$(mktemp -d)
+        cp "$driver" "$backup/driver"
+        cp "$motor" "$backup/motor"
+        trap 'cp "$backup/driver" "$driver"; cp "$backup/motor" "$motor"; rm -f "$backup/driver" "$backup/motor"; rmdir "$backup"' EXIT
+        python3 - "$driver" "$motor" <<'PY'
+from pathlib import Path
+import sys
+
+driver, motor = map(Path, sys.argv[1:])
+def inject(s, anchor, replacement):
+    if s.count(anchor) != 1:
+        raise RuntimeError("Check driver version: " + anchor)
+    return s.replace(anchor, replacement)
+
+d = '#include <zephyr/sys/atomic.h>\natomic_t kai_id_ok, kai_irq_seen;\n' + driver.read_text()
+d = inject(d, 'break; // Device is ready', 'atomic_set(&kai_id_ok, 1); break; // Device is ready')
+d = inject(d, '// Disable interrupts while timer is active',
+           'atomic_set(&kai_irq_seen, 1); // Disable interrupts while timer is active')
+driver.write_text(d)
+
+h = motor.read_text()
+h = inject(h, 'static void kobitokey_haptic_local_input_cb(',
+           'static atomic_t kai_xy_seen;\nstatic void kobitokey_haptic_local_input_cb(')
+h = inject(h, '!atomic_get(&local_ball_on)', 'event->dev != DEVICE_DT_GET(DT_NODELABEL(tb_left))')
+h = inject(h, 'kobitokey_haptic_pulse_rel(event->value);', 'atomic_set(&kai_xy_seen, 1);')
+motor.write_text(h)
+PY
+        cat >> "$motor" <<'DIAG'
+
+/* PAW3222, Kai left only. No configuration writes. Ignore motion during
+ * the pattern and for one second after the motor stops. */
+extern atomic_t kai_id_ok, kai_irq_seen;
+static unsigned kai_remaining;
+static void kai_arm(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(kai_clear, kai_arm);
+static void kai_report(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(kai_work, kai_report);
+
+static void kai_report(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    if (!kai_remaining) {
+        if (!atomic_get(&kai_id_ok)) {
+            kai_remaining = 1; /* ID not confirmed */
+        } else if (!device_is_ready(DEVICE_DT_GET(DT_NODELABEL(tb_left)))) {
+            kai_remaining = 2; /* ID matched, driver failed */
+        } else if (atomic_get(&kai_xy_seen)) {
+            kai_remaining = 5; /* nonzero input */
+        } else if (atomic_get(&kai_irq_seen)) {
+            kai_remaining = 4; /* motion IRQ only */
+        } else {
+            kai_remaining = 3; /* ready, no motion IRQ */
+        }
+    }
+    kobitokey_haptic_effect(CONFIG_KOBITOKEY_HAPTIC_BOOT_EFFECT_LONG);
+    kai_remaining--;
+    if (!kai_remaining) {
+        k_work_reschedule(&kai_clear, K_MSEC(1300));
+    }
+    k_work_reschedule(&kai_work, K_MSEC(kai_remaining ? 700 : 8000));
+}
+
+static void kai_arm(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    atomic_clear(&kai_irq_seen);
+    atomic_clear(&kai_xy_seen);
+}
+
+static int kai_diag_start(void)
+{
+    k_work_schedule(&kai_clear, K_SECONDS(3));
+    k_work_schedule(&kai_work, K_SECONDS(10));
+    return 0;
+}
+SYS_INIT(kai_diag_start, APPLICATION, 99);
+DIAG
+        build_one KobitoKeyKai_left_DIAG "KobitoKeyChoKai_left rgbled_adapter" kobitokey-kai
+      )
       ;;
     muji)  # 小人キー(無印): 左手が親機(コビトコネクトは左手の USB)
       build_one KobitoKey_left  "KobitoKey_left rgbled_adapter" kobitokey-connect-usb
