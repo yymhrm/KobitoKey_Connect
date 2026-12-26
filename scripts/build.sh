@@ -86,17 +86,17 @@ def change(s, old, new):
         raise RuntimeError("Unexpected source: " + old)
     return s.replace(old, new)
 
-o = change(ov.read_text(), 'res-cpi = <760>;', 'res-cpi = <1520>;')
+o = change(ov.read_text(), 'res-cpi = <760>;', 'res-cpi = <2280>;')
 s = change(drv.read_text(), '    int32_t accumulated_y;', '''    int32_t accumulated_y;
     int32_t left_rem_x, left_rem_y;''')
 start = s.index('static void paw32xx_rotate_xy(')
 end = s.index('\n}', start) + 2
 s = s[:start] + '''/* Rotate before scaling. Round once, carry signed fractions per axis.
- * Exact half steps wait for another count so rest cannot produce motion. */
+ * An odd denominator lets us round symmetrically without ties. */
 static int16_t left_quantize(int64_t n, int32_t *rem) {
-    const int32_t den = 2 * 32767;
+    const int32_t den = 3 * 32767;
     n += *rem;
-    const int32_t q = (n + (n < 0 ? -32766 : 32766)) / den;
+    const int32_t q = (n + (n < 0 ? -(den / 2) : den / 2)) / den;
     *rem = (int32_t)(n - (int64_t)q * den);
     return (int16_t)q;
 }
@@ -118,7 +118,7 @@ s = change(s,'        data->accumulated_y = held_y;', '''        data->accumulat
 ov.write_text(o)
 drv.write_text(s)
 PY
-        build_one KobitoKeyKai_left_Precision "KobitoKeyChoKai_left rgbled_adapter" kobitokey-kai
+        build_one KobitoKeyKai_left_2280 "KobitoKeyChoKai_left rgbled_adapter" kobitokey-kai
       )
       # Extra image only: restore both sources before any subsequent target.
       (
@@ -141,8 +141,8 @@ def change(s, key, repl):
 # No rounding in paw32xx_rotate_xy: do the entire configured rotation
 # in kc_ball, which carries fractional counts across reports.
 o = ov.read_text()
-for a,b in [('res-cpi = <760>;', 'res-cpi = <1520>;'),
-            ('hw-cpi = <760 760>;', 'hw-cpi = <1520 760>;'),
+for a,b in [('res-cpi = <760>;', 'res-cpi = <2280>;'),
+            ('hw-cpi = <760 760>;', 'hw-cpi = <2280 760>;'),
             ('rotation-angle = <25>;', 'rotation-angle = <0>;'),
             ('hw-rotation = <25 (-25)>;', 'hw-rotation = <0 (-25)>;')]:
     o = change(o,a,b)
@@ -153,9 +153,9 @@ s = ball.read_text()
 s = change(s,'    memcpy(saved, defaults, sizeof(saved));','''    live[0].cpi = 1140;
     live[0].accel = 1;
     live[0].slow_gain = 1000;
-    live[0].fast_gain = 8000;
-    live[0].slow_speed = 1100;
-    live[0].fast_speed = 2000;
+    live[0].fast_gain = 4000;
+    live[0].slow_speed = 2400;
+    live[0].fast_speed = 4800;
     live[0].exponent = 2;
     memcpy(saved, live, sizeof(saved));''')
 s = change(s,'static bool loaded_fp_found;', '''static bool loaded_fp_found;
@@ -171,9 +171,9 @@ s = change(s,'        memcpy(live, loaded, sizeof(live));','''        memcpy(liv
             live[0].cpi = 1140;
             live[0].accel = 1;
             live[0].slow_gain = 1000;
-            live[0].fast_gain = 8000;
-            live[0].slow_speed = 1100;
-            live[0].fast_speed = 2000;
+            live[0].fast_gain = 4000;
+            live[0].slow_speed = 2400;
+            live[0].fast_speed = 4800;
             live[0].exponent = 2;
         }''')
 s = change(s,'        ret = settings_save_one("kcball/fp", &fp, sizeof(fp));','''        ret = settings_save_one("kcball/fp", &fp, sizeof(fp));
@@ -184,8 +184,8 @@ s = change(s,'        ret = settings_save_one("kcball/fp", &fp, sizeof(fp));',''
 s = change(s,'    settings_delete("kcball/fp");','''    settings_delete("kcball/fp");
     settings_delete("kcball/flick1");''')
 # Preserve physical distances for right-hand non-cursor roles.
-s = change(s,'scale(v, 10, div10,','scale(v, 10, side == 0 ? 2 * div10 : div10,')
-s = change(s,'scale(event->value, 1, KEYS_DIV,','scale(event->value, 1, side == 0 ? 2 * KEYS_DIV : KEYS_DIV,')
+s = change(s,'scale(v, 10, div10,','scale(v, 10, side == 0 ? 3 * div10 : div10,')
+s = change(s,'scale(event->value, 1, KEYS_DIV,','scale(event->value, 1, side == 0 ? 3 * KEYS_DIV : KEYS_DIV,')
 # Round to nearest, carry signed error (including on reversal). No changes to left.
 s = change(s,'static int32_t cursor(','''static int32_t precision_scale(int32_t v, int32_t mul, int32_t div, int32_t *rem) {
     int64_t sum = (int64_t)v * mul + *rem;
@@ -258,7 +258,7 @@ s = change(s,'    input_report(rot_dev[side], INPUT_EV_REL, INPUT_REL_MISC, nx, 
 s = change(s, '    if (!r->accel) {', '    if (side == 0 || !r->accel) {')
 ball.write_text(s)
 PY
-        build_one KobitoKeyKai_right_Flick "KobitoKeyChoKai_right rgbled_adapter" "kobitokey-connect-usb;kobitokey-kai"
+        build_one KobitoKeyKai_right_2280 "KobitoKeyChoKai_right rgbled_adapter" "kobitokey-connect-usb;kobitokey-kai"
       )
       ;;
     muji)  # 小人キー(無印): 左手が親機(コビトコネクトは左手の USB)
