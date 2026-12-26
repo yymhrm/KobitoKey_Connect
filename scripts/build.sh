@@ -73,64 +73,84 @@ for target in "${targets[@]}"; do
       (
         set -e
         driver="$WS/zmk-driver-paw3222/src/paw3222.c"
+        motor="$WS/config/src/kobitokey_haptic.c"
         backup=$(mktemp -d)
         cp "$driver" "$backup/driver"
-        trap 'cp "$backup/driver" "$driver"; rm -f "$backup/driver"; rmdir "$backup"' EXIT
-        python3 - "$driver" <<'PY'
+        cp "$motor" "$backup/motor"
+        trap 'cp "$backup/driver" "$driver"; cp "$backup/motor" "$motor"; rm -f "$backup/driver" "$backup/motor"; rmdir "$backup"' EXIT
+        python3 - "$driver" "$motor" <<'PY'
 from pathlib import Path
 import sys
 
-driver = Path(sys.argv[1])
+driver, motor = map(Path, sys.argv[1:])
 def inject(s, anchor, replacement):
     if s.count(anchor) != 1:
         raise RuntimeError("Check driver version: " + anchor)
     return s.replace(anchor, replacement)
 
-anchor = 'static int paw32xx_init(const struct device *dev) {'
-d = inject(driver.read_text(), anchor, r'''
-#include <hal/nrf_gpio.h>
-/* METER4: no normal sensor transactions or motion IRQ. Dedicated left SPI0.
- * Keep data input-only. Change clock only when select is deasserted.
- * One low slot per line, then an idle reference. */
-enum { KDATA=4, KCLK=5, KCS=9 };
-static unsigned meter_phase;
-static void meter_tick(struct k_work *work);
-static K_WORK_DELAYABLE_DEFINE(meter_timer, meter_tick);
+# Stop before sensor traffic and IRQ enable, after normal bus setup.
+driver.write_text(inject(driver.read_text(), '    ret = paw32xx_configure(dev);',
+    '    ret = -ENODEV; /* METER5 takes ownership at application level */'))
+h = motor.read_text()
+h = inject(h, 'kobitokey_haptic_pulse_rel(event->value);',
+           'return; /* Keep the diagnostic pulse count unambiguous. */')
+motor.write_text(h)
+PY
+        cat >> "$motor" <<'DIAG'
 
-static void meter_tick(struct k_work *work)
+
+#include <hal/nrf_gpio.h>
+enum { M5_DATA=4, M5_CLK=5, M5_CS=9 };
+static unsigned m5_phase, m5_extra;
+static void m5_step(struct k_work *work);
+static void m5_buzz(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(m5_timer, m5_step);
+static K_WORK_DELAYABLE_DEFINE(m5_pulse, m5_buzz);
+static void m5_buzz(struct k_work *work)
 {
     ARG_UNUSED(work);
-    unsigned p = meter_phase;
-    if (p != 0) {
-        nrf_gpio_pin_set(KCS);
-        k_busy_wait(20);
+    kobitokey_haptic_effect(CONFIG_KOBITOKEY_HAPTIC_BOOT_EFFECT_LONG);
+    if (m5_extra) {
+        m5_extra--;
+        k_work_reschedule(&m5_pulse, K_MSEC(700));
     }
-    nrf_gpio_pin_write(KCLK, p != 1);
-    nrf_gpio_cfg_input(KDATA, p == 2 ? NRF_GPIO_PIN_PULLDOWN : NRF_GPIO_PIN_PULLUP);
-    if (p == 0) {
-        k_busy_wait(20);
-        nrf_gpio_pin_clear(KCS);
-    }
-    meter_phase = (p + 1) % 4;
-    k_work_reschedule(&meter_timer, K_SECONDS(5));
 }
-
-static int meter_init(void)
+static void m5_step(struct k_work *work)
 {
+    ARG_UNUSED(work);
+    unsigned p = m5_phase;
+    /* Reclaim SPI only after boot. Deassert CS before changing CLK.
+     * SDIO is always an input, with only weak internal bias. */
     NRF_SPIM0->ENABLE = 0;
-    nrf_gpio_pin_set(KCS);
-    nrf_gpio_cfg_output(KCS);
-    nrf_gpio_cfg_input(KDATA, NRF_GPIO_PIN_PULLUP);
-    nrf_gpio_pin_set(KCLK);
-    nrf_gpio_cfg_output(KCLK);
-    k_work_schedule(&meter_timer, K_SECONDS(5));
-    return -ENODEV; /* intentionally unavailable to normal ZMK sensor users */
+    nrf_gpio_pin_set(M5_CS);
+    nrf_gpio_cfg(M5_CS,NRF_GPIO_PIN_DIR_OUTPUT,NRF_GPIO_PIN_INPUT_CONNECT,
+                 NRF_GPIO_PIN_NOPULL,NRF_GPIO_PIN_S0S1,NRF_GPIO_PIN_NOSENSE);
+    k_busy_wait(20);
+    nrf_gpio_pin_write(M5_CLK, p != 1);
+    nrf_gpio_cfg(M5_CLK,NRF_GPIO_PIN_DIR_OUTPUT,NRF_GPIO_PIN_INPUT_CONNECT,
+                 NRF_GPIO_PIN_NOPULL,NRF_GPIO_PIN_S0S1,NRF_GPIO_PIN_NOSENSE);
+    nrf_gpio_cfg_input(M5_DATA,p == 2 ? NRF_GPIO_PIN_PULLDOWN : NRF_GPIO_PIN_PULLUP);
+    k_busy_wait(50);
+    if (!p) nrf_gpio_pin_clear(M5_CS);
+    k_busy_wait(50);
+    LOG_INF("METER5 phase=%u CS=%u CLK=%u DATA=%u",p,
+            (unsigned)nrf_gpio_pin_read(M5_CS),(unsigned)nrf_gpio_pin_read(M5_CLK),
+            (unsigned)nrf_gpio_pin_read(M5_DATA));
+    if (p < 3) {
+        m5_extra = p;
+        k_work_reschedule(&m5_pulse, K_MSEC(10));
+    }
+    m5_phase = (p + 1) % 4;
+    k_work_reschedule(&m5_timer, K_SECONDS(5));
 }
-
-''' + anchor + '\n    return meter_init();\n')
-driver.write_text(d)
-PY
-        build_one KobitoKeyKai_left_METER4 "KobitoKeyChoKai_left rgbled_adapter" "kobitokey-kai;zmk-usb-logging"
+static int m5_start(void)
+{
+    k_work_schedule(&m5_timer, K_SECONDS(8));
+    return 0;
+}
+SYS_INIT(m5_start, APPLICATION, 99);
+DIAG
+        build_one KobitoKeyKai_left_METER5 "KobitoKeyChoKai_left rgbled_adapter" "kobitokey-kai;zmk-usb-logging"
       )
       ;;
     muji)  # 小人キー(無印): 左手が親機(コビトコネクトは左手の USB)
