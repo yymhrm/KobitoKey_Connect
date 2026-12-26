@@ -258,7 +258,94 @@ s = change(s,'    input_report(rot_dev[side], INPUT_EV_REL, INPUT_REL_MISC, nx, 
 s = change(s, '    if (!r->accel) {', '    if (side == 0 || !r->accel) {')
 ball.write_text(s)
 PY
-        build_one KobitoKeyKai_right_2280 "KobitoKeyChoKai_right rgbled_adapter" "kobitokey-connect-usb;kobitokey-kai"
+        motor="$WS/config/src/kobitokey_haptic.c"
+        (
+          set -eu
+          hold=$(mktemp)
+          cp "$motor" "$hold"
+          trap 'cp "$hold" "$motor"; rm -f "$hold"' EXIT
+          python3 - "$motor" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1])
+s=p.read_text()
+for func in ("static void haptic_setup_work_handler(struct k_work *work)", "void kobitokey_haptic_usb_acknowledge(void)"):
+    key=func+"\n{"
+    assert s.count(key)==1
+    s=s.replace(key,key+"\n    return; /* H1 owns the motor for this boot */")
+p.write_text(s)
+PY
+          cat >> "$motor" <<'ENDH1'
+
+#include <zephyr/drivers/led.h>
+/* H1: one bounded DRV2605L actuator test, then LEDs only.
+ * No preference writes, calibration or changes to drive settings. */
+static int h1_wait(uint8_t *status)
+{
+    for (int i=0;i<150;i++) {
+        k_sleep(K_MSEC(10));
+        uint8_t go;
+        if (drv_read(DRV_REG_GO,&go)) return 2;
+        if (!(go & 1)) {
+            if (drv_read(DRV_REG_STATUS,status)) return 2;
+            if (*status & 3) return 5;
+            if ((*status >> 5) != 7) return 2;
+            return 0;
+        }
+    }
+    return 2;
+}
+static int h1_test(void)
+{
+    if (!haptic_initialized || !device_is_ready(haptic_i2c.bus)) return 1;
+    if (gpio_pin_configure_dt(&haptic_en,GPIO_OUTPUT_ACTIVE)) return 1;
+    k_sleep(K_MSEC(10));
+    uint8_t status=0,mode=0;
+    if (drv_read(DRV_REG_STATUS,&status) || (status >> 5)!=7) return 1;
+    if (status & 3) return 5;
+    if (haptic_bring_up(false)) return 2;
+    if (drv_write(DRV_REG_MODE,6) || drv_read(DRV_REG_MODE,&mode) ||
+        (mode & 0x47)!=6 || drv_write(DRV_REG_GO,1)) return 2;
+    int result=h1_wait(&status);
+    if (result) return result;
+    if (status & DRV_STATUS_DIAG_RESULT) return 3;
+    if (drv_write(DRV_REG_MODE,DRV_MODE_INTERNAL_TRIG)) return 2;
+    for (int i=0;i<2;i++) {
+        k_sleep(K_MSEC(550));
+        if (drv_play_effect(51)) return 2;
+        result=h1_wait(&status);
+        if (result) return result;
+    }
+    return 4;
+}
+static void h1_main(void *a,void *b,void *c)
+{
+    ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
+    const struct device *led=DEVICE_DT_GET(DT_COMPAT_GET_ANY_STATUS_OKAY(gpio_leds));
+    const uint8_t red=DT_NODE_CHILD_IDX(DT_ALIAS(led_red));
+    const uint8_t green=DT_NODE_CHILD_IDX(DT_ALIAS(led_green));
+    const uint8_t blue=DT_NODE_CHILD_IDX(DT_ALIAS(led_blue));
+    int code=h1_test();
+    if (haptic_initialized) haptic_enable_set(false);
+    LOG_INF("HAPTIC1 result=%d",code);
+    if (!device_is_ready(led)) return;
+    for(int group=0;group<24;group++){
+        led_off(led,red); led_off(led,green); led_off(led,blue);
+        k_sleep(K_MSEC(1800));
+        for(int n=0;n<code;n++){
+            if (code==1 || code==2 || code==5) led_on(led,red);
+            if (code==2 || code==4) led_on(led,green);
+            if (code==3) led_on(led,blue);
+            k_sleep(K_MSEC(280));
+            led_off(led,red); led_off(led,green); led_off(led,blue);
+            k_sleep(K_MSEC(260));
+        }
+    }
+}
+K_THREAD_DEFINE(h1_thread,2048,h1_main,NULL,NULL,NULL,10,0,6000);
+ENDH1
+          build_one KobitoKeyKai_right_HapticTest "KobitoKeyChoKai_right rgbled_adapter" "kobitokey-connect-usb;kobitokey-kai"
+        )
       )
       ;;
     muji)  # 小人キー(無印): 左手が親機(コビトコネクトは左手の USB)
