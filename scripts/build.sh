@@ -88,13 +88,92 @@ def inject(s, anchor, replacement):
         raise RuntimeError("Check driver version: " + anchor)
     return s.replace(anchor, replacement)
 
-d = '#include <zephyr/sys/atomic.h>\nint kai_reads[10];\nunsigned kai_count;\n' + driver.read_text()
-anchor = 'ret = paw32xx_read_reg(dev, PAW32XX_PRODUCT_ID1, &val);'
-d = inject(d, anchor, anchor + '''
-        /* Record the original boot attempts only. No extra SPI transactions. */
-        if (kai_count < 10) {
-            kai_reads[kai_count++] = ret < 0 ? ret : (int)val;
-        }''')
+anchor = 'static int paw32xx_init(const struct device *dev) {'
+d = inject(driver.read_text(), anchor, r'''
+#include <hal/nrf_gpio.h>
+/* Left Kai only. Take over the dedicated SPI0 bus only after failed init.
+ * No sensor register writes. SDIO stays input, weak down supplies address 0.
+ * P0.04 data, P0.05 clock, P0.09 active-low select per left overlay. */
+enum { KDATA=4, KCLK=5, KCS=9 };
+unsigned kai_result = 6, kai_cs, kai_idle, kai_clk;
+unsigned kai_bytes[4] = {256,256,256,256};
+
+static unsigned kai_level(unsigned pin, unsigned high)
+{
+    nrf_gpio_pin_write(pin,high);
+    k_busy_wait(10);
+    return !!nrf_gpio_pin_read(pin);
+}
+static unsigned kai_bias(nrf_gpio_pin_pull_t pull)
+{
+    nrf_gpio_cfg_input(KDATA,pull);
+    k_busy_wait(30);
+    return !!nrf_gpio_pin_read(KDATA);
+}
+static unsigned kai_id(nrf_gpio_pin_pull_t pull)
+{
+    unsigned v = 0;
+    kai_bias(NRF_GPIO_PIN_PULLDOWN);
+    if (kai_level(KCS,0)) return 256;
+    for (int i=0;i<8;i++) {
+        kai_level(KCLK,0);
+        kai_level(KCLK,1);
+    }
+    kai_bias(pull);
+    for (int i=0;i<8;i++) {
+        kai_level(KCLK,0);
+        v = (v<<1) | !!nrf_gpio_pin_read(KDATA);
+        kai_level(KCLK,1);
+    }
+    if (!kai_level(KCS,1)) return 256;
+    k_busy_wait(100);
+    return v;
+}
+static void kai_line_test(void)
+{
+    NRF_SPIM0->ENABLE = 0;
+    nrf_gpio_cfg_input(KDATA,NRF_GPIO_PIN_NOPULL);
+    nrf_gpio_pin_set(KCS);
+    nrf_gpio_cfg(KCS,NRF_GPIO_PIN_DIR_OUTPUT,NRF_GPIO_PIN_INPUT_CONNECT,
+                 NRF_GPIO_PIN_NOPULL,NRF_GPIO_PIN_S0S1,NRF_GPIO_PIN_NOSENSE);
+    nrf_gpio_pin_set(KCLK);
+    nrf_gpio_cfg(KCLK,NRF_GPIO_PIN_DIR_OUTPUT,NRF_GPIO_PIN_INPUT_CONNECT,
+                 NRF_GPIO_PIN_NOPULL,NRF_GPIO_PIN_S0S1,NRF_GPIO_PIN_NOSENSE);
+    k_busy_wait(100);
+    kai_cs = kai_level(KCS,1);
+    if (!kai_cs) { kai_result=1; goto done; }
+    kai_cs = (kai_cs<<1) | kai_level(KCS,0);
+    kai_cs = (kai_cs<<1) | kai_level(KCS,1);
+    if (kai_cs!=5) { kai_result=1; goto done; }
+    kai_clk = kai_level(KCLK,0);
+    kai_clk = (kai_clk<<1) | kai_level(KCLK,1);
+    if (kai_clk!=1) goto done;
+    kai_idle = kai_bias(NRF_GPIO_PIN_PULLDOWN);
+    kai_idle = (kai_idle<<1) | kai_bias(NRF_GPIO_PIN_PULLUP);
+    if (kai_idle==3) { kai_result=2; goto done; }
+    if (!kai_idle) { kai_result=3; goto done; }
+    if (kai_idle!=1) goto done;
+    for (int i=0;i<4;i++) {
+        kai_bytes[i]=kai_id((i&1)?NRF_GPIO_PIN_PULLUP:NRF_GPIO_PIN_PULLDOWN);
+        if (kai_bytes[i]>255) { kai_result=1; goto done; }
+        if (kai_bytes[i]==0x30) kai_result=5;
+    }
+    if (kai_result!=5 && !kai_bytes[0] && kai_bytes[1]==255 &&
+        !kai_bytes[2] && kai_bytes[3]==255) kai_result=4;
+done:
+    nrf_gpio_pin_set(KCS);
+    nrf_gpio_pin_set(KCLK);
+    nrf_gpio_cfg_input(KDATA,NRF_GPIO_PIN_NOPULL);
+}
+
+''' + anchor)
+d = inject(d, '    ret = paw32xx_configure(dev);', '''
+    ret = paw32xx_configure(dev);
+    if (ret == 0) {
+        kai_result = 5;
+    } else {
+        kai_line_test();
+    }''')
 driver.write_text(d)
 h = motor.read_text()
 h = inject(h, 'kobitokey_haptic_pulse_rel(event->value);',
@@ -103,54 +182,19 @@ motor.write_text(h)
 PY
         cat >> "$motor" <<'DIAG'
 
-/* Left PAW3222 boot ID trace. Driver fills this before APPLICATION init. */
-extern int kai_reads[10];
-extern unsigned kai_count;
+extern unsigned kai_result, kai_cs, kai_idle, kai_clk, kai_bytes[4];
 static unsigned kai_remaining;
 static void kai_report(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(kai_work, kai_report);
-
-static unsigned kai_pattern(void)
-{
-    int first = -1;
-    bool varied = false;
-    for (unsigned i = 0; i < kai_count; ++i) {
-        const int sample = kai_reads[i];
-        if (sample < 0) {
-            varied = true;
-            continue;
-        }
-        if (sample == 0x30) {
-            return 5;
-        }
-        if (first < 0) {
-            first = sample;
-        }
-        if (first != sample) {
-            varied = true;
-        }
-    }
-    if (first < 0) return 6;
-    if (varied) return 4;
-    if (first == 0) return 1;
-    if (first == 255) return 2;
-    return 3;
-}
-
 static void kai_report(struct k_work *work)
 {
     ARG_UNUSED(work);
     if (!kai_remaining) {
-        kai_remaining = kai_pattern();
-        LOG_INF("KAI_ID2 count=%u attempts=%u ready=%d expected=0x30",
-                kai_remaining, kai_count, (int)device_is_ready(DEVICE_DT_GET(DT_NODELABEL(tb_left))));
-        for (unsigned i = 0; i < kai_count; ++i) {
-            if (kai_reads[i] < 0) {
-                LOG_INF("KAI_ID2 try=%u SPI error=%d", i+1, kai_reads[i]);
-            } else {
-                LOG_INF("KAI_ID2 try=%u ID=0x%02x", i+1, (unsigned)kai_reads[i]);
-            }
-        }
+        kai_remaining = kai_result;
+        LOG_INF("KAI_LINE3 result=%u cs=%u idle=%u clk=%u",
+                kai_result,kai_cs,kai_idle,kai_clk);
+        LOG_INF("KAI_LINE3 down/up=%x/%x %x/%x (100=untested)",
+                kai_bytes[0],kai_bytes[1],kai_bytes[2],kai_bytes[3]);
     }
     kobitokey_haptic_effect(CONFIG_KOBITOKEY_HAPTIC_BOOT_EFFECT_LONG);
     --kai_remaining;
@@ -164,7 +208,7 @@ static int kai_diag_start(void)
 }
 SYS_INIT(kai_diag_start, APPLICATION, 99);
 DIAG
-        build_one KobitoKeyKai_left_ID2 "KobitoKeyChoKai_left rgbled_adapter" "kobitokey-kai;zmk-usb-logging"
+        build_one KobitoKeyKai_left_LINE3 "KobitoKeyChoKai_left rgbled_adapter" "kobitokey-kai;zmk-usb-logging"
       )
       ;;
     muji)  # 小人キー(無印): 左手が親機(コビトコネクトは左手の USB)
