@@ -90,7 +90,7 @@ def inject(s, anchor, replacement):
 
 # Stop before sensor traffic and IRQ enable, after normal bus setup.
 driver.write_text(inject(driver.read_text(), '    ret = paw32xx_configure(dev);',
-    '    ret = -ENODEV; /* METER5 takes ownership at application level */'))
+    '    ret = -ENODEV; /* METER6 takes ownership at application level */'))
 h = motor.read_text()
 h = inject(h, 'kobitokey_haptic_pulse_rel(event->value);',
            'return; /* Keep the diagnostic pulse count unambiguous. */')
@@ -100,57 +100,71 @@ PY
 
 
 #include <hal/nrf_gpio.h>
-enum { M5_DATA=4, M5_CLK=5, M5_CS=9 };
-static unsigned m5_phase, m5_extra;
-static void m5_step(struct k_work *work);
-static void m5_buzz(struct k_work *work);
-static K_WORK_DELAYABLE_DEFINE(m5_timer, m5_step);
-static K_WORK_DELAYABLE_DEFINE(m5_pulse, m5_buzz);
-static void m5_buzz(struct k_work *work)
+enum { M6_DATA=4, M6_CLK=5, M6_CS=9 };
+static unsigned m6_phase, m6_extra;
+static void m6_step(struct k_work *work);
+static void m6_buzz(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(m6_timer, m6_step);
+static K_WORK_DELAYABLE_DEFINE(m6_pulse, m6_buzz);
+static void m6_buzz(struct k_work *work)
 {
     ARG_UNUSED(work);
     kobitokey_haptic_effect(CONFIG_KOBITOKEY_HAPTIC_BOOT_EFFECT_LONG);
-    if (m5_extra) {
-        m5_extra--;
-        k_work_reschedule(&m5_pulse, K_MSEC(700));
+    if (m6_extra) {
+        m6_extra--;
+        k_work_reschedule(&m6_pulse, K_MSEC(700));
     }
 }
-static void m5_step(struct k_work *work)
+static void m6_step(struct k_work *work)
 {
     ARG_UNUSED(work);
-    unsigned p = m5_phase;
-    /* Reclaim SPI only after boot. Deassert CS before changing CLK.
-     * SDIO is always an input, with only weak internal bias. */
-    NRF_SPIM0->ENABLE = 0;
-    nrf_gpio_pin_set(M5_CS);
-    nrf_gpio_cfg(M5_CS,NRF_GPIO_PIN_DIR_OUTPUT,NRF_GPIO_PIN_INPUT_CONNECT,
-                 NRF_GPIO_PIN_NOPULL,NRF_GPIO_PIN_S0S1,NRF_GPIO_PIN_NOSENSE);
-    k_busy_wait(20);
-    nrf_gpio_pin_write(M5_CLK, p != 1);
-    nrf_gpio_cfg(M5_CLK,NRF_GPIO_PIN_DIR_OUTPUT,NRF_GPIO_PIN_INPUT_CONNECT,
-                 NRF_GPIO_PIN_NOPULL,NRF_GPIO_PIN_S0S1,NRF_GPIO_PIN_NOSENSE);
-    nrf_gpio_cfg_input(M5_DATA,p == 2 ? NRF_GPIO_PIN_PULLDOWN : NRF_GPIO_PIN_PULLUP);
-    k_busy_wait(50);
-    if (!p) nrf_gpio_pin_clear(M5_CS);
-    k_busy_wait(50);
-    LOG_INF("METER5 phase=%u CS=%u CLK=%u DATA=%u",p,
-            (unsigned)nrf_gpio_pin_read(M5_CS),(unsigned)nrf_gpio_pin_read(M5_CLK),
-            (unsigned)nrf_gpio_pin_read(M5_DATA));
-    if (p < 3) {
-        m5_extra = p;
-        k_work_reschedule(&m5_pulse, K_MSEC(10));
+    /* SENSOR UNPLUGGED. Start without probes. Never drive a line
+     * that fails the weak bias checks. Leave SPI clock/select idle. */
+    static unsigned fault;
+    static bool armed;
+    unsigned high = !m6_phase;
+    if (!armed && !fault) {
+        NRF_SPIM0->ENABLE = 0;
+        nrf_gpio_pin_set(M6_CS);
+        nrf_gpio_cfg_output(M6_CS);
+        nrf_gpio_pin_set(M6_CLK);
+        nrf_gpio_cfg_output(M6_CLK);
+        for (int i=0; i<4 && !fault; ++i) {
+            nrf_gpio_cfg_input(M6_DATA,NRF_GPIO_PIN_PULLDOWN);
+            k_busy_wait(200);
+            if (nrf_gpio_pin_read(M6_DATA)) { fault=3; break; }
+            nrf_gpio_cfg_input(M6_DATA,NRF_GPIO_PIN_PULLUP);
+            k_busy_wait(200);
+            if (!nrf_gpio_pin_read(M6_DATA)) { fault=3; break; }
+        }
+        armed = !fault;
     }
-    m5_phase = (p + 1) % 4;
-    k_work_reschedule(&m5_timer, K_SECONDS(5));
+    else if (!fault && !!nrf_gpio_pin_read(M6_DATA) != !high) {
+        fault=4; /* previous output did not hold */
+    }
+    if (!fault) {
+        nrf_gpio_pin_write(M6_DATA,high);
+        nrf_gpio_cfg(M6_DATA,NRF_GPIO_PIN_DIR_OUTPUT,NRF_GPIO_PIN_INPUT_CONNECT,
+                     NRF_GPIO_PIN_NOPULL,NRF_GPIO_PIN_S0S1,NRF_GPIO_PIN_NOSENSE);
+        k_busy_wait(80);
+        if (!!nrf_gpio_pin_read(M6_DATA) != high) fault=4;
+    }
+    if (fault) nrf_gpio_cfg_input(M6_DATA,NRF_GPIO_PIN_NOPULL);
+    unsigned pulses = fault ? fault : (high ? 1 : 2);
+    LOG_INF("METER6 D4 target=%u pulses=%u",high,pulses);
+    m6_extra = pulses - 1;
+    k_work_reschedule(&m6_pulse, K_MSEC(10));
+    m6_phase ^= 1;
+    k_work_reschedule(&m6_timer, K_SECONDS(6));
 }
-static int m5_start(void)
+static int m6_start(void)
 {
-    k_work_schedule(&m5_timer, K_SECONDS(8));
+    k_work_schedule(&m6_timer, K_SECONDS(8));
     return 0;
 }
-SYS_INIT(m5_start, APPLICATION, 99);
+SYS_INIT(m6_start, APPLICATION, 99);
 DIAG
-        build_one KobitoKeyKai_left_METER5 "KobitoKeyChoKai_left rgbled_adapter" "kobitokey-kai;zmk-usb-logging"
+        build_one KobitoKeyKai_left_METER6 "KobitoKeyChoKai_left rgbled_adapter" "kobitokey-kai;zmk-usb-logging"
       )
       ;;
     muji)  # 小人キー(無印): 左手が親機(コビトコネクトは左手の USB)
