@@ -68,6 +68,58 @@ for target in "${targets[@]}"; do
     kai)   # 小人キー改: 超と同じで、ジェスチャーパッドだけ止める(snippet kobitokey-kai)
       build_one KobitoKeyKai_right "KobitoKeyChoKai_right rgbled_adapter" "kobitokey-connect-usb;kobitokey-kai"
       build_one KobitoKeyKai_left  "KobitoKeyChoKai_left rgbled_adapter" kobitokey-kai
+      # LEFT ONLY: keep the split link in 760 CPI units, including haptics.
+      (
+        set -eu
+        ov="$WS/config/boards/shields/KobitoKeyChoKai/KobitoKeyChoKai_left.overlay"
+        drv="$WS/zmk-driver-paw3222/src/paw3222.c"
+        bak=$(mktemp -d)
+        cp "$ov" "$bak/overlay"
+        cp "$drv" "$bak/driver"
+        trap 'cp "$bak/overlay" "$ov"; cp "$bak/driver" "$drv"; rm -f "$bak/overlay" "$bak/driver"; rmdir "$bak"' EXIT
+        python3 - "$ov" "$drv" <<'PY'
+from pathlib import Path
+import sys
+ov, drv = map(Path, sys.argv[1:])
+def change(s, old, new):
+    if s.count(old) != 1:
+        raise RuntimeError("Unexpected source: " + old)
+    return s.replace(old, new)
+
+o = change(ov.read_text(), 'res-cpi = <760>;', 'res-cpi = <1520>;')
+s = change(drv.read_text(), '    int32_t accumulated_y;', '''    int32_t accumulated_y;
+    int32_t left_rem_x, left_rem_y;''')
+start = s.index('static void paw32xx_rotate_xy(')
+end = s.index('\n}', start) + 2
+s = s[:start] + '''/* Rotate before scaling. Round once, carry signed fractions per axis.
+ * Exact half steps wait for another count so rest cannot produce motion. */
+static int16_t left_quantize(int64_t n, int32_t *rem) {
+    const int32_t den = 2 * 32767;
+    n += *rem;
+    const int32_t q = (n + (n < 0 ? -32766 : 32766)) / den;
+    *rem = (int32_t)(n - (int64_t)q * den);
+    return (int16_t)q;
+}
+
+static void paw32xx_rotate_xy(int16_t *x, int16_t *y, int16_t angle,
+                              int32_t *rx, int32_t *ry) {
+    const int64_t c = paw32xx_cos_q15(angle);
+    const int64_t sn = paw32xx_sin_q15(angle);
+    const int32_t a = *x, b = *y;
+    *x = left_quantize(a*c - b*sn, rx);
+    *y = left_quantize(a*sn + b*c, ry);
+}''' + s[end:]
+s = change(s,'    paw32xx_rotate_xy(&x, &y, cfg->rotation_angle);','''    const int32_t prev_rx = data->left_rem_x, prev_ry = data->left_rem_y;
+    paw32xx_rotate_xy(&x, &y, cfg->rotation_angle,
+                      &data->left_rem_x, &data->left_rem_y);''')
+s = change(s,'        data->accumulated_y = held_y;', '''        data->accumulated_y = held_y;
+        data->left_rem_x = prev_rx;
+        data->left_rem_y = prev_ry;''')
+ov.write_text(o)
+drv.write_text(s)
+PY
+        build_one KobitoKeyKai_left_Precision "KobitoKeyChoKai_left rgbled_adapter" kobitokey-kai
+      )
       # Extra image only: restore both sources before any subsequent target.
       (
         set -eu
