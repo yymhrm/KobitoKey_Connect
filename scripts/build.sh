@@ -74,8 +74,11 @@ for target in "${targets[@]}"; do
       ball_src="$WS/config/src/kobitokey_ball.c"
       orig=$(mktemp)
       cp "$ball_src" "$orig"
-      trap 'cp "$orig" "$ball_src"; rm -f "$orig"' EXIT
-      python3 - "$ball_src" <<'PY'
+      widget_src="$WS/zmk-rgbled-widget/src/widget.c"
+      old_widget=$(mktemp)
+      cp "$widget_src" "$old_widget"
+      trap 'cp "$orig" "$ball_src"; cp "$old_widget" "$widget_src"; rm -f "$orig" "$old_widget"' EXIT
+      python3 - "$ball_src" "$widget_src" <<'PY'
 from pathlib import Path
 import sys
 ball = Path(sys.argv[1])
@@ -194,6 +197,38 @@ s = change(s,'    input_report(rot_dev[side], INPUT_EV_REL, INPUT_REL_MISC, nx, 
     input_report(rot_dev[side], INPUT_EV_REL, INPUT_REL_MISC, nx, false, K_NO_WAIT);''')
 s = change(s, '    if (!r->accel) {', '    if (side == 0 || !r->accel) {')
 ball.write_text(s)
+# Only in the original XIAO build, integrate into the pinned widget's LED owner.
+widget = Path(sys.argv[2])
+w = widget.read_text()
+marker = 'extern void led_process_thread('
+w = change(w, marker, '''#include <hal/nrf_gpio.h>
+#include <hal/nrf_power.h>
+
+/* Original XIAO BLE: monitor the charger, never drive CHG or change charge current.
+ * The onboard USB regulator senses VBUS even on the BLE-only half.
+ * Reuse the widget thread so queued blinks and active layers retain priority. */
+static uint8_t white_rest_color(void) {
+    if (led_layer_color) {
+        return led_layer_color;
+    }
+    if (!(NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk)) {
+        return 0;
+    }
+    const uint32_t pin = NRF_GPIO_PIN_MAP(0, 17);
+    nrf_gpio_cfg_input(pin, NRF_GPIO_PIN_PULLUP);
+    k_busy_wait(30);
+    const bool charging = nrf_gpio_pin_read(pin) == 0;
+    nrf_gpio_cfg_default(pin);
+    return charging ? 3 : 2;
+}
+''' + marker)
+w = change(w, '        k_msgq_get(&led_msgq, &blink, K_FOREVER);', '''        if (k_msgq_get(&led_msgq, &blink, K_MSEC(750)) != 0) {
+            set_rgb_leds(white_rest_color(), 0);
+            continue;
+        }''')
+w = change(w, 'set_rgb_leds(led_layer_color,', 'set_rgb_leds(white_rest_color(),')
+w = change(w, 'set_rgb_leds(blink.color, 0);', 'set_rgb_leds(white_rest_color(), 0);')
+widget.write_text(w)
 PY
       build_one KobitoKey_left  "KobitoKey_left rgbled_adapter" kobitokey-connect-usb
       build_one KobitoKey_right "KobitoKey_right rgbled_adapter"
