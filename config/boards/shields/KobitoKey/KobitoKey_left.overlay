@@ -37,7 +37,7 @@
         reg = <0>;
         spi-max-frequency = <2000000>;
         irq-gpios = <&gpio0 2 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
-        cpi = <200>; /* センサー感度 */
+        cpi = <2200>; /* センサー感度 */
 
 
         evt-type = <INPUT_EV_REL>;
@@ -50,7 +50,7 @@
  * ボールはコビトコネクト(設定ページ)から変えられる kc_ball で計算する(超改と同じ部品)。
  * 並びはどれも <右 左>。右のボールは右手から split で届き、左のボールはこの左手のもの。
  * ここは最初の値で、公開版(v1.0.1)と同じ動きになるように写した:
- *   右  カーソル 600cpi・加速なし
+ *   右  カーソル 1140cpi・フリック加速
  *   左  スクロール専用。縦 1/15・横なし
  *   向き 公開版の sensor_rotation は 5°刻みの表を引くので、+24 は実際には 20°、
  *        -24 は -25° だった。その実際の角度を kc_ball が回す(センサー側では回さない)。
@@ -84,8 +84,8 @@
         /* センサーの付き方: カーソルでどの軸を反転するか(bit0 横・bit1 縦)。
          * 右は右手側で縦を反転して届くのでそのまま。左もそのままでカーソルが合う(実機で確かめた) */
         mount-invert = <0 0>;
-        hw-cpi = <600 200>;          /* センサーに設定している cpi */
-        cpi = <600 200>;
+        hw-cpi = <2200 2200>;          /* センサーに設定している cpi */
+        cpi = <1140 760>;
         accel = <0 0>;
         slow-speed = <1500 1500>;    /* 加速を入れたときの曲線(超改と同じ) */
         fast-speed = <5500 5500>;
@@ -93,16 +93,16 @@
         fast-gain = <4800 4800>;
         curve-exponent = <4 4>;
         idle-ms = <120>;
-        scroll-x = <15 15>;
-        scroll-y = <8 15>;
+        scroll-x = <15 20>;
+        scroll-y = <8 12>;
         scroll-invert-x = <0 0>;
         scroll-invert-y = <0 0>;     /* 実機で確かめた: 反転なしで合う(超改と同じ) */
-        scroll-no-x = <0 1>;
-        straight-lock = <0 0>;
+        scroll-no-x = <0 0>;
+        straight-lock = <1 1>;
         tick = <5 5>;
 
         auto-layer = <3>;
-        auto-ms = <5000>;
+        auto-ms = <10000>;
         haptic-scroll = <0>;         /* 無印には振動が無い */
 
         base { layer = <0>; mode = <1 2>; };
