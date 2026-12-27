@@ -201,8 +201,10 @@ ball.write_text(s)
 widget = Path(sys.argv[2])
 w = widget.read_text()
 marker = 'extern void led_process_thread('
-w = change(w, marker, '''#include <hal/nrf_gpio.h>
+w = '''#include <hal/nrf_gpio.h>
 #include <hal/nrf_power.h>
+''' + w
+w = change(w, marker, '''
 
 /* Original XIAO BLE: monitor the charger, never drive CHG or change charge current.
  * The onboard USB regulator senses VBUS even on the BLE-only half.
