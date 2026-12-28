@@ -59,6 +59,7 @@ build_one() {
     grep -x CONFIG_ZMK_SLEEP=y "$build_dir/zephyr/.config"
     grep -x CONFIG_ZMK_IDLE_SLEEP_TIMEOUT=900000 "$build_dir/zephyr/.config"
     grep -q 'wakeup-source;' "$build_dir/zephyr/zephyr.dts"
+    grep -x CONFIG_ZMK_BATTERY_REPORT_INTERVAL=60 "$build_dir/zephyr/.config"
     grep -x CONFIG_POWEROFF=y "$build_dir/zephyr/.config"
   fi
   cp "$build_dir/zephyr/zmk.uf2" "$OUT/$name.uf2"
@@ -84,12 +85,15 @@ for target in "${targets[@]}"; do
       old_widget=$(mktemp)
       cp "$widget_src" "$old_widget"
       activity="$WS/zmk/app/src/activity.c"
+      battery="$WS/zmk/app/src/battery.c"
+      old_battery=$(mktemp)
+      cp "$battery" "$old_battery"
       backup=$(mktemp)
       cp "$activity" "$backup"
       sleep_cfg=$(mktemp --suffix=.conf)
-      printf '%s\n' CONFIG_ZMK_SLEEP=y CONFIG_KOBITOKEY_SLEEP=n CONFIG_ZMK_IDLE_SLEEP_TIMEOUT=900000 > "$sleep_cfg"
-      trap 'cp "$backup" "$activity"; rm -f "$backup" "$sleep_cfg"; cp "$orig" "$ball_src"; cp "$old_widget" "$widget_src"; rm -f "$orig" "$old_widget"' EXIT
-      python3 - "$ball_src" "$widget_src" "$activity" <<'PY'
+      printf '%s\n' CONFIG_ZMK_SLEEP=y CONFIG_KOBITOKEY_SLEEP=n CONFIG_ZMK_IDLE_SLEEP_TIMEOUT=900000 CONFIG_ZMK_BATTERY_REPORT_INTERVAL=60 > "$sleep_cfg"
+      trap 'cp "$old_battery" "$battery"; rm -f "$old_battery"; cp "$backup" "$activity"; rm -f "$backup" "$sleep_cfg"; cp "$orig" "$ball_src"; cp "$old_widget" "$widget_src"; rm -f "$orig" "$old_widget"' EXIT
+      python3 - "$ball_src" "$widget_src" "$activity" "$battery" <<'PY'
 from pathlib import Path
 import sys
 ball = Path(sys.argv[1])
@@ -257,6 +261,7 @@ start = a.index("bool is_usb_power_present(void) {")
 end = a.index("}", start) + 1
 a = a[:start] + '''#include <hal/nrf_power.h>
 extern void white_usb_refresh(void);
+extern void white_battery_power_changed(bool powered);
 bool is_usb_power_present(void) {
     return (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0;
 }''' + a[end:]
@@ -268,8 +273,32 @@ a = change(a, hook, hook + '''
         was_powered = powered;
         activity_last_uptime = k_uptime_get();
         white_usb_refresh();
+        white_battery_power_changed(powered);
     }''')
 activity.write_text(a)
+
+# Both halves: preserve the existing ZMK measurement timer in USB idle.
+# Use the same VBUS signal as sleep and LEDs, even without USB HID.
+battery = Path(sys.argv[4])
+b = battery.read_text()
+marker = 'static int zmk_battery_init(void) {'
+b = change(b, marker, '''extern bool is_usb_power_present(void);
+void white_battery_power_changed(bool powered) {
+    if (powered || zmk_activity_get_state() == ZMK_ACTIVITY_ACTIVE) {
+        zmk_battery_start_reporting();
+    } else {
+        k_timer_stop(&battery_timer);
+    }
+}
+
+''' + marker)
+b = change(b, '        case ZMK_ACTIVITY_IDLE:', '''        case ZMK_ACTIVITY_IDLE:
+            if (is_usb_power_present()) {
+                return 0;
+            }
+            k_timer_stop(&battery_timer);
+            return 0;''')
+battery.write_text(b)
 PY
       build_one KobitoKey_left  "KobitoKey_left rgbled_adapter" kobitokey-connect-usb "$sleep_cfg"
       build_one KobitoKey_right "KobitoKey_right rgbled_adapter" "" "$sleep_cfg"
@@ -288,3 +317,4 @@ PY
       ;;
   esac
 done
+
