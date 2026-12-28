@@ -55,6 +55,11 @@ build_one() {
   [ -n "$snippet" ] && cmake_args+=("-DSNIPPET=$snippet")
   [ -n "$extra_conf" ] && cmake_args+=("-DEXTRA_CONF_FILE=$extra_conf")
   west build -p always -s "$WS/zmk/app" -d "$build_dir" -b seeeduino_xiao_ble -- "${cmake_args[@]}"
+  if [[ "$name" == KobitoKey_left || "$name" == KobitoKey_right ]]; then
+    grep -x CONFIG_ZMK_SLEEP=y "$build_dir/zephyr/.config"
+    grep -x CONFIG_ZMK_IDLE_SLEEP_TIMEOUT=900000 "$build_dir/zephyr/.config"
+    grep -q 'wakeup-source;' "$build_dir/zephyr/zephyr.dts"
+  fi
   cp "$build_dir/zephyr/zmk.uf2" "$OUT/$name.uf2"
   echo "built: $OUT/$name.uf2"
 }
@@ -77,8 +82,13 @@ for target in "${targets[@]}"; do
       widget_src="$WS/zmk-rgbled-widget/src/widget.c"
       old_widget=$(mktemp)
       cp "$widget_src" "$old_widget"
-      trap 'cp "$orig" "$ball_src"; cp "$old_widget" "$widget_src"; rm -f "$orig" "$old_widget"' EXIT
-      python3 - "$ball_src" "$widget_src" <<'PY'
+      activity="$WS/zmk/app/src/activity.c"
+      backup=$(mktemp)
+      cp "$activity" "$backup"
+      sleep_cfg=$(mktemp --suffix=.conf)
+      printf '%s\n' CONFIG_ZMK_SLEEP=y CONFIG_ZMK_IDLE_SLEEP_TIMEOUT=900000 > "$sleep_cfg"
+      trap 'cp "$backup" "$activity"; rm -f "$backup" "$sleep_cfg"; cp "$orig" "$ball_src"; cp "$old_widget" "$widget_src"; rm -f "$orig" "$old_widget"' EXIT
+      python3 - "$ball_src" "$widget_src" "$activity" <<'PY'
 from pathlib import Path
 import sys
 ball = Path(sys.argv[1])
@@ -209,6 +219,14 @@ w = change(w, marker, '''
 /* Original XIAO BLE: monitor the charger, never drive CHG or change charge current.
  * The onboard USB regulator senses VBUS even on the BLE-only half.
  * Reuse the widget thread so queued blinks and active layers retain priority. */
+/* The existing ZMK activity tick signals VBUS edges on either half. */
+void white_usb_refresh(void) {
+    struct blink_item redraw = {0};
+    k_msgq_put(&led_msgq, &redraw, K_NO_WAIT);
+}
+static bool white_plugged(void) {
+    return (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0;
+}
 static uint8_t white_rest_color(void) {
     if (led_layer_color) {
         return led_layer_color;
@@ -224,16 +242,36 @@ static uint8_t white_rest_color(void) {
     return charging ? 3 : 2;
 }
 ''' + marker)
-w = change(w, '        k_msgq_get(&led_msgq, &blink, K_FOREVER);', '''        if (k_msgq_get(&led_msgq, &blink, K_MSEC(750)) != 0) {
+w = change(w, '        k_msgq_get(&led_msgq, &blink, K_FOREVER);', '''        if (k_msgq_get(&led_msgq, &blink, white_plugged() ? K_SECONDS(2) : K_FOREVER) != 0) {
             set_rgb_leds(white_rest_color(), 0);
             continue;
         }''')
 w = change(w, 'set_rgb_leds(led_layer_color,', 'set_rgb_leds(white_rest_color(),')
 w = change(w, 'set_rgb_leds(blink.color, 0);', 'set_rgb_leds(white_rest_color(), 0);')
 widget.write_text(w)
+
+activity = Path(sys.argv[3])
+a = activity.read_text()
+start = a.index("bool is_usb_power_present(void) {")
+end = a.index("}", start) + 1
+a = a[:start] + '''#include <hal/nrf_power.h>
+extern void white_usb_refresh(void);
+bool is_usb_power_present(void) {
+    return (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0;
+}''' + a[end:]
+hook = "void activity_work_handler(struct k_work *work) {"
+a = change(a, hook, hook + '''
+    static bool was_powered;
+    bool powered = is_usb_power_present();
+    if (powered != was_powered) {
+        was_powered = powered;
+        activity_last_uptime = k_uptime_get();
+        white_usb_refresh();
+    }''')
+activity.write_text(a)
 PY
-      build_one KobitoKey_left  "KobitoKey_left rgbled_adapter" kobitokey-connect-usb
-      build_one KobitoKey_right "KobitoKey_right rgbled_adapter"
+      build_one KobitoKey_left  "KobitoKey_left rgbled_adapter" kobitokey-connect-usb "$sleep_cfg"
+      build_one KobitoKey_right "KobitoKey_right rgbled_adapter" "" "$sleep_cfg"
       )
       ;;
     reset) # 設定を消す(左右どちらにも)
