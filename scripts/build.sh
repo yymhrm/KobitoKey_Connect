@@ -59,6 +59,7 @@ build_one() {
     grep -x CONFIG_ZMK_SLEEP=y "$build_dir/zephyr/.config"
     grep -x CONFIG_ZMK_IDLE_SLEEP_TIMEOUT=900000 "$build_dir/zephyr/.config"
     grep -q 'wakeup-source;' "$build_dir/zephyr/zephyr.dts"
+    grep -x CONFIG_POWEROFF=y "$build_dir/zephyr/.config"
   fi
   cp "$build_dir/zephyr/zmk.uf2" "$OUT/$name.uf2"
   echo "built: $OUT/$name.uf2"
