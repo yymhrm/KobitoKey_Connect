@@ -87,7 +87,7 @@ for target in "${targets[@]}"; do
       backup=$(mktemp)
       cp "$activity" "$backup"
       sleep_cfg=$(mktemp --suffix=.conf)
-      printf '%s\n' CONFIG_ZMK_SLEEP=y CONFIG_ZMK_IDLE_SLEEP_TIMEOUT=900000 > "$sleep_cfg"
+      printf '%s\n' CONFIG_ZMK_SLEEP=y CONFIG_KOBITOKEY_SLEEP=n CONFIG_ZMK_IDLE_SLEEP_TIMEOUT=900000 > "$sleep_cfg"
       trap 'cp "$backup" "$activity"; rm -f "$backup" "$sleep_cfg"; cp "$orig" "$ball_src"; cp "$old_widget" "$widget_src"; rm -f "$orig" "$old_widget"' EXIT
       python3 - "$ball_src" "$widget_src" "$activity" <<'PY'
 from pathlib import Path
